@@ -209,7 +209,7 @@ call`);
         const call = await python;
         const p = payload();
         const image = toBytes(p.image);
-        let cut = null;
+        let cut;  // undefined reaches Python as None (null would arrive as JsNull)
         if (p.photo && p.cutout) {
           const shown = photo;
           cut = shown.saliency ?? (shown.saliency = await saliency(call, image));  // once per photo
