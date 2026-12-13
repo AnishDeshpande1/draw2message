@@ -15,7 +15,7 @@
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   button, select, input { font: inherit; padding: 4px 10px; }
   button[aria-pressed="true"] { background: #222; color: #fff; }
-  /* The art is scaled to fit this box by fitPreview(), so it is never cropped. */
+  /* The art is scaled to fit this box by showPreview(), so it is never cropped. */
   pre { flex: 1; min-height: 120px; background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 8px;
         margin: 0; overflow: hidden; font: 10px/1.15 ui-monospace, monospace; }
   @media (max-width: 800px) {  /* phones: stack the output under the canvas */
@@ -69,8 +69,12 @@
   let erase = false;
   let latest = 0;          // id of the newest preview request; older replies are ignored
   let timer;
-  let photo = null;        // {url, bitmap} while a photo is loaded; drawing is off until Clear
-  const MAX_PHOTO = 1600;  // px, longest side sent to the server (the art is <= 64 cols anyway)
+  let photo = null;        // {url, bitmap, saliency?} while a photo is loaded; drawing is off until Clear
+  let presets = null;      // {mobile, laptop} column counts, from the backend
+  const MAX_PHOTO = 1600;  // px, longest side we render from (the art is <= 64 cols anyway)
+  const say = (text) => { $("status").textContent = text; };  // the status line
+
+  /* ---------- drawing ---------- */
 
   function pointerPos(e) {
     const r = board.getBoundingClientRect();
@@ -127,7 +131,7 @@
   }
 
   async function loadPhoto(file) {
-    if (!file || !file.type.startsWith("image/")) { $("status").textContent = "That isn't an image."; return; }
+    if (!file || !file.type.startsWith("image/")) { say("That isn't an image."); return; }
     const bitmap = await createImageBitmap(file);  // applies the photo's EXIF rotation
     const scale = Math.min(1, MAX_PHOTO / Math.max(bitmap.width, bitmap.height));
     const small = document.createElement("canvas");
@@ -137,21 +141,88 @@
     const type = file.type === "image/png" ? "image/png" : "image/jpeg";  // PNG keeps transparency
     photo = { url: small.toDataURL(type, 0.92), bitmap };
     strokes.length = 0;
-    $("status").textContent = $("cutout").checked ? "Removing background..." : "";
+    say($("cutout").checked ? "Removing background..." : "");
     redraw();
   }
 
   function payload() {
     const base = { style: $("style").value, cols: +$("cols").value };
     if (photo) return { ...base, image: photo.url, photo: true, cutout: $("cutout").checked };
-    return { ...base, image: board.toDataURL("image/png") };
+    return { ...base, image: board.toDataURL("image/png"), photo: false, cutout: false };
   }
 
-  async function post(path) {
-    const res = await fetch(path, { method: "POST", body: JSON.stringify(payload()) });
-    if (!res.ok) throw new Error((await res.text()).trim() || `server said ${res.status}`);
-    return res.text();
+  /* ---------- backends: the local `d2m draw` server, or Python in the browser (GitHub Pages) ---------- */
+
+  function serverBackend() {  // `d2m draw` opens the page with ?local=1&style=..&cols=..&mobile=..&laptop=..
+    async function post(path) {
+      const res = await fetch(path, { method: "POST", body: JSON.stringify(payload()) });
+      if (!res.ok) throw new Error((await res.text()).trim() || `server said ${res.status}`);
+      return res.text();
+    }
+    return {
+      presets: Promise.resolve({ mobile: +params.get("mobile"), laptop: +params.get("laptop") }),
+      render: () => post("/render"),
+      done: () => post("/done"),
+    };
   }
+
+  function browserBackend() {  // runs d2m's own Python with Pyodide; the cut-out model with onnxruntime-web
+    const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";
+    const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+    const loadScript = (src) => new Promise((resolve, reject) => document.head.append(Object.assign(
+      document.createElement("script"), { src, onload: resolve, onerror: () => reject(new Error(`could not load ${src}`)) })));
+    const toBytes = (dataUrl) => Uint8Array.from(atob(dataUrl.split(",")[1]), (c) => c.charCodeAt(0));
+
+    const python = (async () => {  // ~20 MB on the first visit, then cached by the browser
+      say("Loading the converter (first visit only, ~20 MB)...");
+      await loadScript(PYODIDE + "pyodide.js");
+      const py = await loadPyodide({ indexURL: PYODIDE });
+      await py.loadPackage(["numpy", "pillow"]);
+      py.unpackArchive(await (await fetch("d2m.zip")).arrayBuffer(), "zip");  // the d2m package, built with the site
+      say("");
+      return py.runPython(`
+from pyodide.ffi import JsProxy
+from d2m import webapi
+def call(name, *args):  # JS typed arrays arrive as proxies; webapi wants bytes
+    return getattr(webapi, name)(*(a.to_bytes() if isinstance(a, JsProxy) else a for a in args))
+call`);
+    })();
+
+    let session = null;
+    async function saliency(call, image) {  // run the cut-out model on a photo -> Float32Array(320 * 320)
+      if (!session) {
+        await loadScript(ORT + "ort.min.js");
+        Object.assign(ort.env.wasm, { wasmPaths: ORT, numThreads: 1 });  // 1 thread: Pages can't enable shared memory
+        session = await ort.InferenceSession.create("model/u2netp.onnx");
+      }
+      const raw = call("model_input", image);
+      const bytes = raw.toJs();
+      raw.destroy();
+      const input = new ort.Tensor("float32", new Float32Array(bytes.slice().buffer), [1, 3, 320, 320]);
+      const out = await session.run({ [session.inputNames[0]]: input });
+      return out[session.outputNames[0]].data;
+    }
+
+    return {
+      presets: python.then((call) => call("presets").toJs({ dict_converter: Object.fromEntries })),
+      async render() {
+        const call = await python;
+        const p = payload();
+        const image = toBytes(p.image);
+        let cut = null;
+        if (p.photo && p.cutout) {
+          const shown = photo;
+          cut = shown.saliency ?? (shown.saliency = await saliency(call, image));  // once per photo
+        }
+        return call("render", image, p.style, p.cols, p.photo, cut);
+      },
+      done: null,  // nothing to hand back to on the web: Copy is the result
+    };
+  }
+
+  const backend = params.has("local") ? serverBackend() : browserBackend();
+
+  /* ---------- preview ---------- */
 
   function showPreview(text) {  // set the art, then scale it so all of it fits the box: no cropping, no scrolling
     const pre = $("preview");
@@ -167,29 +238,29 @@
 
   function refreshPreview() {  // debounced so quick edits send one request
     clearTimeout(timer);
-    if (!$("cols").checkValidity() || !$("cols").value) return;  // mid-typing, e.g. an empty box
+    if (!$("cols").checkValidity() || !$("cols").value) return;  // mid-typing, or the backend is still loading
     timer = setTimeout(async () => {
       const id = ++latest;
       try {
-        const text = strokes.length || photo ? await post("/render") : "";
+        const text = strokes.length || photo ? await backend.render() : "";
         if (id !== latest) return;
         showPreview(text);
-        $("status").textContent = "";
-      } catch (err) { $("status").textContent = `Preview failed: ${err.message}`; }
+        say("");
+      } catch (err) { say(`Preview failed: ${err.message}`); }
     }, 150);
   }
 
   async function copyText() {
     await navigator.clipboard.writeText($("preview").textContent);
-    $("status").textContent = "Copied. Paste it into your chat.";
+    say("Copied. Paste it into your chat.");
   }
 
   async function done() {
-    if (!strokes.length && !photo) { $("status").textContent = "Draw something or drop a photo first."; return; }
-    showPreview(await post("/done"));
+    if (!strokes.length && !photo) { say("Draw something or drop a photo first."); return; }
+    showPreview(await backend.done());
     document.querySelectorAll("button, input, select").forEach((el) => { el.disabled = el.id !== "copy"; });
     board.style.pointerEvents = "none";  // the server has stopped; further edits would go nowhere
-    $("status").textContent = "Saved. You can still Copy; the terminal has the file path. Close this tab when done.";
+    say("Saved. You can still Copy; the terminal has the file path. Close this tab when done.");
   }
 
   function setTool(eraser) {
@@ -198,6 +269,9 @@
     $("eraser").setAttribute("aria-pressed", eraser);
   }
 
+  /* ---------- wiring ---------- */
+
+  const showError = (what) => (err) => say(`${what} failed: ${err.message}`);
   board.addEventListener("pointerdown", beginStroke);
   board.addEventListener("pointermove", extendStroke);
   board.addEventListener("pointerup", endStroke);
@@ -207,7 +281,6 @@
   $("undo").onclick = () => { strokes.pop(); redraw(); };
   $("clear").onclick = () => { strokes.length = 0; photo = null; redraw(); };
   $("style").oninput = $("cols").oninput = $("cutout").oninput = refreshPreview;  // "input" fires on every edit
-  const showError = (what) => (err) => { $("status").textContent = `${what} failed: ${err.message}`; };
   $("upload").onchange = (e) => { loadPhoto(e.target.files[0]).catch(showError("Upload")); e.target.value = ""; };
   document.addEventListener("dragover", (e) => { e.preventDefault(); document.querySelector("main").classList.add("dragging"); });
   document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.querySelector("main").classList.remove("dragging"); });
@@ -216,14 +289,19 @@
     document.querySelector("main").classList.remove("dragging");
     loadPhoto(e.dataTransfer.files[0]).catch(showError("Upload"));
   });
-  $("mobile").onclick = () => { $("cols").value = params.get("mobile"); refreshPreview(); };
-  $("laptop").onclick = () => { $("cols").value = params.get("laptop"); refreshPreview(); };
-  $("copy").onclick = () => copyText().catch((err) => { $("status").textContent = `Copy failed: ${err.message}`; });
-  $("done").onclick = () => done().catch((err) => { $("status").textContent = `Done failed: ${err.message}`; });
-
+  $("mobile").onclick = () => { if (presets) { $("cols").value = presets.mobile; refreshPreview(); } };
+  $("laptop").onclick = () => { if (presets) { $("cols").value = presets.laptop; refreshPreview(); } };
+  $("copy").onclick = () => copyText().catch(showError("Copy"));
+  $("done").onclick = () => done().catch(showError("Done"));
+  $("done").hidden = !backend.done;
   window.addEventListener("resize", () => showPreview($("preview").textContent));
+
   $("style").value = params.get("style") || "braille";
-  $("cols").value = params.get("cols") || params.get("laptop");
+  backend.presets.then((p) => {
+    presets = p;
+    $("cols").value = params.get("cols") || p.laptop;
+    refreshPreview();  // anything drawn while loading gets rendered now
+  }).catch(showError("Loading"));
   redraw();
 </script>
 </body>

@@ -34,6 +34,22 @@ The subject cut-out uses the U²-Net-p model (Apache-2.0, 4.6 MB), downloaded on
 `~/.cache/draw2message/` and checked against a pinned SHA-256. Tall subjects are narrowed so
 the art is at most twice as many rows as columns.
 
+## Web version
+
+Live at **https://anishdeshpande1.github.io/draw2message/**. The same page as `d2m draw`, but the
+converter (this repo's Python, via [Pyodide](https://pyodide.org)) and the photo cut-out model
+(via onnxruntime-web) run in your browser: nothing is uploaded, and it works on a phone.
+The first visit downloads ~20 MB; after that it's cached.
+
+Try it locally (it needs a web server; opening the file directly won't work):
+
+```sh
+bash scripts/build_site.sh            # assembles _site/: page, d2m.zip, model
+python3 -m http.server -d _site 8000  # then open http://localhost:8000
+```
+
+Every push to `main` runs the tests and redeploys (`.github/workflows/pages.yml`).
+
 ## Calibrating width
 
 Chat apps wrap long lines, which breaks the picture. To find your device's limit:

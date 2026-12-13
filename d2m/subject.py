@@ -32,6 +32,13 @@ def to_alpha(pred: np.ndarray, size: tuple[int, int]) -> Image.Image:
     return Image.fromarray((norm * 255).astype(np.uint8)).resize(size, Image.Resampling.LANCZOS)
 
 
+def apply_saliency(img: Image.Image, pred: np.ndarray) -> Image.Image:
+    """Photo + model output -> RGBA photo whose alpha is the subject mask."""
+    rgba = img.convert("RGBA")
+    rgba.putalpha(to_alpha(pred, img.size))
+    return rgba
+
+
 def model_path() -> Path:
     """Path to the model, downloading and checksum-verifying it on first use."""
     if MODEL_PATH.exists():
@@ -55,6 +62,4 @@ def cutout(img: Image.Image) -> Image.Image:
         raise RuntimeError('photo cut-out needs: pip install "draw2message[photo]" (or use --no-cutout)')
     session = ort.InferenceSession(str(model_path()), providers=["CPUExecutionProvider"])
     pred = session.run(None, {session.get_inputs()[0].name: to_input(img)})[0][0, 0]
-    rgba = img.convert("RGBA")
-    rgba.putalpha(to_alpha(pred, img.size))
-    return rgba
+    return apply_saliency(img, pred)

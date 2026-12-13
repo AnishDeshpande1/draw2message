@@ -96,7 +96,7 @@ def serve(style: str, cols: int, open_browser: bool = True) -> Drawing | None:
     """Run the canvas until the user clicks Done; return the drawing (None if cancelled with Ctrl+C)."""
     httpd = HTTPServer(("127.0.0.1", 0), Handler)  # port 0: let the OS pick a free port
     httpd.drawing = None
-    query = urlencode({"style": style, "cols": cols, **layout.PRESETS})
+    query = urlencode({"local": 1, "style": style, "cols": cols, **layout.PRESETS})  # local: render here
     url = f"http://127.0.0.1:{httpd.server_port}/?{query}"
     print(f"canvas: {url}\n(click Done in the page when finished, Ctrl+C to cancel)", file=sys.stderr)
     if open_browser:
