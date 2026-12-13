@@ -1,0 +1,8 @@
+# core (v1: canvas drawing -> text message)
+numpy>=1.26
+pillow>=10.0
+pyperclip>=1.9       # clipboard (uses clip.exe on WSL, pbcopy on macOS, xclip/wl-copy on Linux)
+
+# later phases, not installed yet:
+# rembg              # photo input: cut out the foreground subject (MIT, ONNX u2net)
+# opencv-python      # video input: frame extraction

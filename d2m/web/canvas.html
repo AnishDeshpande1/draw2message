@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>draw2message</title>
+<style>
+  body { margin: 0; font: 14px system-ui, sans-serif; background: #f4f4f2; color: #222; }
+  main { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; align-items: flex-start; }
+  canvas { background: #fff; border: 1px solid #ccc; border-radius: 6px; touch-action: none;
+           width: min(900px, 100%); height: auto; cursor: crosshair; }
+  aside { flex: 1; min-width: 280px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select, input { font: inherit; padding: 4px 10px; }
+  button[aria-pressed="true"] { background: #222; color: #fff; }
+  pre { background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 0;
+        min-height: 120px; overflow: auto; font: 12px/1.15 ui-monospace, monospace; }
+  #status { color: #666; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="board" width="900" height="700"></canvas>
+  <aside>
+    <div class="row">
+      <button id="pen" aria-pressed="true">Pen</button>
+      <button id="eraser" aria-pressed="false">Eraser</button>
+      <label>Size <input id="size" type="range" min="2" max="40" value="8"></label>
+      <button id="undo">Undo</button>
+      <button id="clear">Clear</button>
+    </div>
+    <div class="row">
+      <select id="style"><option value="braille">Braille</option><option value="lines">Lines</option></select>
+      <button id="mobile">Mobile</button>
+      <button id="laptop">Laptop</button>
+      <label>Width <input id="cols" type="number" min="1" max="500" style="width: 5em"></label>
+    </div>
+    <pre id="preview"></pre>
+    <div class="row">
+      <button id="copy">Copy</button>
+      <button id="done">Done</button>
+    </div>
+    <div id="status"></div>
+  </aside>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const board = $("board");
+  const ctx = board.getContext("2d");
+  const params = new URLSearchParams(location.search);
+  const strokes = [];      // [{size, erase, points: [[x, y], ...]}]; source of truth for undo
+  let current = null;      // stroke being drawn
+  let erase = false;
+  let latest = 0;          // id of the newest preview request; older replies are ignored
+  let timer;
+
+  function pointerPos(e) {
+    const r = board.getBoundingClientRect();
+    return [(e.clientX - r.left) * board.width / r.width, (e.clientY - r.top) * board.height / r.height];
+  }
+
+  function paint(stroke, from) {
+    ctx.strokeStyle = ctx.fillStyle = stroke.erase ? "#fff" : "#000";
+    ctx.lineWidth = stroke.size;
+    ctx.lineCap = ctx.lineJoin = "round";
+    const pts = stroke.points;
+    if (pts.length === 1) {  // a tap is a dot
+      ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], stroke.size / 2, 0, 2 * Math.PI); ctx.fill();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(...pts[Math.max(0, from - 1)]);
+    for (let i = Math.max(1, from); i < pts.length; i++) ctx.lineTo(...pts[i]);
+    ctx.stroke();
+  }
+
+  function beginStroke(e) {
+    board.setPointerCapture(e.pointerId);
+    current = { size: +$("size").value, erase, points: [pointerPos(e)] };
+    strokes.push(current);
+    paint(current, 0);
+  }
+
+  function extendStroke(e) {
+    if (!current) return;
+    current.points.push(pointerPos(e));
+    paint(current, current.points.length - 1);
+  }
+
+  function endStroke() {
+    if (!current) return;
+    current = null;
+    refreshPreview();
+  }
+
+  function redraw() {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, board.width, board.height);
+    strokes.forEach((s) => paint(s, 0));
+    refreshPreview();
+  }
+
+  function settings() {
+    return { style: $("style").value, cols: +$("cols").value };
+  }
+
+  async function post(path) {
+    const res = await fetch(path, {
+      method: "POST",
+      body: JSON.stringify({ png: board.toDataURL("image/png"), ...settings() }),
+    });
+    if (!res.ok) throw new Error(`server said ${res.status}`);
+    return res.text();
+  }
+
+  function refreshPreview() {  // debounced so quick edits send one request
+    clearTimeout(timer);
+    if (!$("cols").checkValidity() || !$("cols").value) return;  // mid-typing, e.g. an empty box
+    timer = setTimeout(async () => {
+      const id = ++latest;
+      try {
+        const text = strokes.length ? await post("/render") : "";
+        if (id !== latest) return;
+        $("preview").textContent = text;
+        $("status").textContent = "";
+      } catch (err) { $("status").textContent = `Preview failed: ${err.message}`; }
+    }, 150);
+  }
+
+  async function copyText() {
+    await navigator.clipboard.writeText($("preview").textContent);
+    $("status").textContent = "Copied. Paste it into your chat.";
+  }
+
+  async function done() {
+    if (!strokes.length) { $("status").textContent = "Draw something first."; return; }
+    $("preview").textContent = await post("/done");
+    document.querySelectorAll("button, input, select").forEach((el) => { el.disabled = el.id !== "copy"; });
+    board.style.pointerEvents = "none";  // the server has stopped; further edits would go nowhere
+    $("status").textContent = "Saved. You can still Copy; the terminal has the file path. Close this tab when done.";
+  }
+
+  function setTool(eraser) {
+    erase = eraser;
+    $("pen").setAttribute("aria-pressed", !eraser);
+    $("eraser").setAttribute("aria-pressed", eraser);
+  }
+
+  board.addEventListener("pointerdown", beginStroke);
+  board.addEventListener("pointermove", extendStroke);
+  board.addEventListener("pointerup", endStroke);
+  board.addEventListener("pointercancel", endStroke);
+  $("pen").onclick = () => setTool(false);
+  $("eraser").onclick = () => setTool(true);
+  $("undo").onclick = () => { strokes.pop(); redraw(); };
+  $("clear").onclick = () => { strokes.length = 0; redraw(); };
+  $("style").oninput = $("cols").oninput = refreshPreview;  // "input" fires on every edit, not just on blur
+  $("mobile").onclick = () => { $("cols").value = params.get("mobile"); refreshPreview(); };
+  $("laptop").onclick = () => { $("cols").value = params.get("laptop"); refreshPreview(); };
+  $("copy").onclick = () => copyText().catch((err) => { $("status").textContent = `Copy failed: ${err.message}`; });
+  $("done").onclick = () => done().catch((err) => { $("status").textContent = `Done failed: ${err.message}`; });
+
+  $("style").value = params.get("style") || "braille";
+  $("cols").value = params.get("cols") || params.get("laptop");
+  redraw();
+</script>
+</body>
+</html>
