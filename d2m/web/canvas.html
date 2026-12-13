@@ -6,16 +6,27 @@
 <title>draw2message</title>
 <style>
   body { margin: 0; font: 14px system-ui, sans-serif; background: #f4f4f2; color: #222; }
-  main { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; align-items: flex-start; }
-  canvas { background: #fff; border: 1px solid #ccc; border-radius: 6px; touch-action: none;
-           width: min(900px, 100%); height: auto; cursor: crosshair; }
-  aside { flex: 1; min-width: 280px; display: flex; flex-direction: column; gap: 10px; }
+  /* Canvas and output side by side, both fitting the window: no page scrolling. */
+  main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); gap: 16px;
+         padding: 16px; height: 100vh; box-sizing: border-box; }
+  canvas { background: #fff; border: 1px solid #ccc; border-radius: 6px; touch-action: none; cursor: crosshair;
+           width: min(100%, calc((100vh - 32px) * 900 / 700)); height: auto; }  /* 900x700 keeps its shape */
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   button, select, input { font: inherit; padding: 4px 10px; }
   button[aria-pressed="true"] { background: #222; color: #fff; }
-  pre { background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 0;
-        min-height: 120px; overflow: auto; font: 12px/1.15 ui-monospace, monospace; }
+  /* The art is scaled to fit this box by fitPreview(), so it is never cropped. */
+  pre { flex: 1; min-height: 120px; background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 8px;
+        margin: 0; overflow: hidden; font: 10px/1.15 ui-monospace, monospace; }
+  @media (max-width: 800px) {  /* phones: stack the output under the canvas */
+    main { grid-template-columns: 1fr; height: auto; }
+    canvas { width: 100%; }
+    pre { flex: none; height: 60vh; }
+  }
   #status { color: #666; min-height: 1.2em; }
+  .hint { color: #666; margin: 0; }
+  label.button { border: 1px solid #888; border-radius: 3px; padding: 4px 10px; background: #eee; cursor: pointer; }
+  main.dragging canvas { outline: 3px dashed #222; outline-offset: -3px; }
 </style>
 </head>
 <body>
@@ -35,6 +46,11 @@
       <button id="laptop">Laptop</button>
       <label>Width <input id="cols" type="number" min="1" max="500" style="width: 5em"></label>
     </div>
+    <div class="row">
+      <label class="button">Upload photo <input id="upload" type="file" accept="image/*" hidden></label>
+      <label><input id="cutout" type="checkbox" checked> Remove background</label>
+    </div>
+    <p class="hint">Draw on the canvas, or drop a photo anywhere on the page. Clear returns to drawing.</p>
     <pre id="preview"></pre>
     <div class="row">
       <button id="copy">Copy</button>
@@ -53,6 +69,8 @@
   let erase = false;
   let latest = 0;          // id of the newest preview request; older replies are ignored
   let timer;
+  let photo = null;        // {url, bitmap} while a photo is loaded; drawing is off until Clear
+  const MAX_PHOTO = 1600;  // px, longest side sent to the server (the art is <= 64 cols anyway)
 
   function pointerPos(e) {
     const r = board.getBoundingClientRect();
@@ -75,6 +93,7 @@
   }
 
   function beginStroke(e) {
+    if (photo) return;
     board.setPointerCapture(e.pointerId);
     current = { size: +$("size").value, erase, points: [pointerPos(e)] };
     strokes.push(current);
@@ -93,24 +112,57 @@
     refreshPreview();
   }
 
+  function drawFitted(bitmap) {  // centre the photo on the board, keeping its aspect ratio
+    const s = Math.min(board.width / bitmap.width, board.height / bitmap.height);
+    const w = bitmap.width * s, h = bitmap.height * s;
+    ctx.drawImage(bitmap, (board.width - w) / 2, (board.height - h) / 2, w, h);
+  }
+
   function redraw() {
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, board.width, board.height);
-    strokes.forEach((s) => paint(s, 0));
+    if (photo) drawFitted(photo.bitmap);
+    else strokes.forEach((s) => paint(s, 0));
     refreshPreview();
   }
 
-  function settings() {
-    return { style: $("style").value, cols: +$("cols").value };
+  async function loadPhoto(file) {
+    if (!file || !file.type.startsWith("image/")) { $("status").textContent = "That isn't an image."; return; }
+    const bitmap = await createImageBitmap(file);  // applies the photo's EXIF rotation
+    const scale = Math.min(1, MAX_PHOTO / Math.max(bitmap.width, bitmap.height));
+    const small = document.createElement("canvas");
+    small.width = Math.round(bitmap.width * scale);
+    small.height = Math.round(bitmap.height * scale);
+    small.getContext("2d").drawImage(bitmap, 0, 0, small.width, small.height);
+    const type = file.type === "image/png" ? "image/png" : "image/jpeg";  // PNG keeps transparency
+    photo = { url: small.toDataURL(type, 0.92), bitmap };
+    strokes.length = 0;
+    $("status").textContent = $("cutout").checked ? "Removing background..." : "";
+    redraw();
+  }
+
+  function payload() {
+    const base = { style: $("style").value, cols: +$("cols").value };
+    if (photo) return { ...base, image: photo.url, photo: true, cutout: $("cutout").checked };
+    return { ...base, image: board.toDataURL("image/png") };
   }
 
   async function post(path) {
-    const res = await fetch(path, {
-      method: "POST",
-      body: JSON.stringify({ png: board.toDataURL("image/png"), ...settings() }),
-    });
-    if (!res.ok) throw new Error(`server said ${res.status}`);
+    const res = await fetch(path, { method: "POST", body: JSON.stringify(payload()) });
+    if (!res.ok) throw new Error((await res.text()).trim() || `server said ${res.status}`);
     return res.text();
+  }
+
+  function showPreview(text) {  // set the art, then scale it so all of it fits the box: no cropping, no scrolling
+    const pre = $("preview");
+    pre.textContent = text;
+    pre.style.fontSize = "10px";
+    if (!text) return;
+    const range = document.createRange();
+    range.selectNodeContents(pre);
+    const art = range.getBoundingClientRect();  // size of the text itself at 10px
+    const room = Math.min((pre.clientWidth - 16) / art.width, (pre.clientHeight - 16) / art.height);
+    pre.style.fontSize = `${Math.min(16, 10 * room)}px`;
   }
 
   function refreshPreview() {  // debounced so quick edits send one request
@@ -119,9 +171,9 @@
     timer = setTimeout(async () => {
       const id = ++latest;
       try {
-        const text = strokes.length ? await post("/render") : "";
+        const text = strokes.length || photo ? await post("/render") : "";
         if (id !== latest) return;
-        $("preview").textContent = text;
+        showPreview(text);
         $("status").textContent = "";
       } catch (err) { $("status").textContent = `Preview failed: ${err.message}`; }
     }, 150);
@@ -133,8 +185,8 @@
   }
 
   async function done() {
-    if (!strokes.length) { $("status").textContent = "Draw something first."; return; }
-    $("preview").textContent = await post("/done");
+    if (!strokes.length && !photo) { $("status").textContent = "Draw something or drop a photo first."; return; }
+    showPreview(await post("/done"));
     document.querySelectorAll("button, input, select").forEach((el) => { el.disabled = el.id !== "copy"; });
     board.style.pointerEvents = "none";  // the server has stopped; further edits would go nowhere
     $("status").textContent = "Saved. You can still Copy; the terminal has the file path. Close this tab when done.";
@@ -153,13 +205,23 @@
   $("pen").onclick = () => setTool(false);
   $("eraser").onclick = () => setTool(true);
   $("undo").onclick = () => { strokes.pop(); redraw(); };
-  $("clear").onclick = () => { strokes.length = 0; redraw(); };
-  $("style").oninput = $("cols").oninput = refreshPreview;  // "input" fires on every edit, not just on blur
+  $("clear").onclick = () => { strokes.length = 0; photo = null; redraw(); };
+  $("style").oninput = $("cols").oninput = $("cutout").oninput = refreshPreview;  // "input" fires on every edit
+  const showError = (what) => (err) => { $("status").textContent = `${what} failed: ${err.message}`; };
+  $("upload").onchange = (e) => { loadPhoto(e.target.files[0]).catch(showError("Upload")); e.target.value = ""; };
+  document.addEventListener("dragover", (e) => { e.preventDefault(); document.querySelector("main").classList.add("dragging"); });
+  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.querySelector("main").classList.remove("dragging"); });
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();  // otherwise the browser navigates to the dropped file
+    document.querySelector("main").classList.remove("dragging");
+    loadPhoto(e.dataTransfer.files[0]).catch(showError("Upload"));
+  });
   $("mobile").onclick = () => { $("cols").value = params.get("mobile"); refreshPreview(); };
   $("laptop").onclick = () => { $("cols").value = params.get("laptop"); refreshPreview(); };
   $("copy").onclick = () => copyText().catch((err) => { $("status").textContent = `Copy failed: ${err.message}`; });
   $("done").onclick = () => done().catch((err) => { $("status").textContent = `Done failed: ${err.message}`; });
 
+  window.addEventListener("resize", () => showPreview($("preview").textContent));
   $("style").value = params.get("style") || "braille";
   $("cols").value = params.get("cols") || params.get("laptop");
   redraw();

@@ -21,6 +21,19 @@ Flags: `--mobile` / `--laptop` (default) / `--width N`, `--style braille|lines`,
 
 Results are saved to `./out/` (`d2m draw` also saves the drawing as a `.png`, so you can re-render it with `d2m convert`).
 
+## Photos
+
+```sh
+uv pip install -e ".[photo]"                       # adds onnxruntime (~85 MB)
+d2m convert photo.jpg --photo                      # cut out the subject, shade it in braille
+d2m convert photo.jpg --photo --style lines        # trace its outline instead
+d2m convert photo.jpg --photo --no-cutout          # keep the background
+```
+
+The subject cut-out uses the U²-Net-p model (Apache-2.0, 4.6 MB), downloaded on first use to
+`~/.cache/draw2message/` and checked against a pinned SHA-256. Tall subjects are narrowed so
+the art is at most twice as many rows as columns.
+
 ## Calibrating width
 
 Chat apps wrap long lines, which breaks the picture. To find your device's limit:

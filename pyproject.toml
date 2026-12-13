@@ -13,6 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+photo = ["onnxruntime>=1.17"]
 
 [project.scripts]
 d2m = "d2m.cli:main"

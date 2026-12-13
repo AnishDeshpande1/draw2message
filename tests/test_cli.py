@@ -30,3 +30,24 @@ def test_convert_blank_image_fails(tmp_path):
 def test_calibrate_lines_is_fenced(capsys):
     cli.main(["calibrate", "--style", "lines", "--width", "10"])
     assert capsys.readouterr().out.splitlines() == ["```", "##### 5", "########## 10", "```"]
+
+
+def test_convert_photo_without_cutout(tmp_path, capsys):
+    src = tmp_path / "photo.png"
+    img = Image.new("RGB", (120, 120), "white")
+    ImageDraw.Draw(img).rectangle((30, 30, 90, 90), fill=(90, 90, 90))  # mid-grey: needs dithering
+    img.save(src)
+    assert cli.main(["convert", str(src), "--photo", "--no-cutout", "-o", str(tmp_path / "p.txt")]) == 0
+    assert capsys.readouterr().out.strip()
+
+
+def test_convert_photo_cutout_failure_is_reported(tmp_path, monkeypatch, capsys):
+    from d2m import subject
+
+    def fail(img):
+        raise RuntimeError("no model")
+    monkeypatch.setattr(subject, "cutout", fail)
+    src = tmp_path / "photo.png"
+    Image.new("RGB", (10, 10), "white").save(src)
+    assert cli.main(["convert", str(src), "--photo"]) == 1
+    assert "no model" in capsys.readouterr().err

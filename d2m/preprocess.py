@@ -1,14 +1,65 @@
 """Image -> boolean ink mask (True = ink). All functions are pure."""
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
+
+
+def to_gray(img: Image.Image) -> np.ndarray:
+    """Flatten transparency onto white and convert to 8-bit grayscale."""
+    rgba = img.convert("RGBA")
+    flat = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba)
+    return np.asarray(flat.convert("L"))
 
 
 def to_ink(img: Image.Image, threshold: int = 128, invert: bool = False) -> np.ndarray:
-    """Flatten transparency onto white, convert to grayscale, return pixels darker than threshold."""
-    rgba = img.convert("RGBA")
-    flat = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba)
-    gray = np.asarray(flat.convert("L"))
+    """Pixels darker than threshold (lighter, if invert) count as ink."""
+    gray = to_gray(img)
     return gray >= threshold if invert else gray < threshold
+
+
+def crop_to_alpha(img: Image.Image, opaque: int = 128) -> Image.Image:
+    """Crop to the box of pixels at least `opaque` alpha (a cut-out subject); no alpha -> unchanged."""
+    if "A" not in img.getbands():
+        return img
+    ys, xs = np.nonzero(np.asarray(img.getchannel("A")) >= opaque)
+    if ys.size == 0:
+        return img
+    return img.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+
+
+def resize_gray(gray: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize a grayscale array to (width, height) with Lanczos filtering."""
+    return np.asarray(Image.fromarray(gray).resize(size, Image.Resampling.LANCZOS))
+
+
+def subject_pixels(img: Image.Image, opaque: int = 128) -> np.ndarray:
+    """Pixels belonging to the subject: alpha >= `opaque`, or every pixel if there is no alpha."""
+    if "A" not in img.getbands():
+        return np.ones((img.height, img.width), bool)
+    return np.asarray(img.getchannel("A")) >= opaque
+
+
+def stretch(gray: np.ndarray, subject: np.ndarray) -> np.ndarray:
+    """Stretch the subject's tones to the full 0-255 range (2nd-98th percentile); background -> white."""
+    if not subject.any():
+        return gray
+    lo, hi = np.percentile(gray[subject], (2, 98))
+    out = np.clip((gray.astype(np.float32) - lo) * 255 / max(hi - lo, 1), 0, 255)
+    return np.where(subject, out, 255).astype(np.uint8)
+
+
+def dither(gray: np.ndarray) -> np.ndarray:
+    """Floyd-Steinberg dither: tones become dot density; dark dots are ink."""
+    return np.asarray(Image.fromarray(gray).convert("1")) == 0
+
+
+def edges(gray: np.ndarray, strength: float = 0.35, blur: float = 1.5) -> np.ndarray:
+    """Sobel edges at least `strength` x the strongest edge, after a Gaussian blur that hides fine texture."""
+    gray = np.asarray(Image.fromarray(gray).filter(ImageFilter.GaussianBlur(blur))) if blur else gray
+    g = np.pad(gray.astype(np.float32), 1, mode="edge")
+    gx = (g[:-2, 2:] + 2 * g[1:-1, 2:] + g[2:, 2:]) - (g[:-2, :-2] + 2 * g[1:-1, :-2] + g[2:, :-2])
+    gy = (g[2:, :-2] + 2 * g[2:, 1:-1] + g[2:, 2:]) - (g[:-2, :-2] + 2 * g[:-2, 1:-1] + g[:-2, 2:])
+    mag = np.hypot(gx, gy)
+    return mag >= strength * mag.max() if mag.max() > 0 else np.zeros(gray.shape, bool)
 
 
 def crop_to_ink(mask: np.ndarray) -> np.ndarray:

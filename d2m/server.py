@@ -4,8 +4,10 @@ import io
 import json
 import sys
 import webbrowser
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode, urlparse
 
 from PIL import Image
@@ -13,23 +15,45 @@ from PIL import Image
 from d2m import STYLES, layout, to_text
 
 PAGE = Path(__file__).parent / "web" / "canvas.html"
-MAX_BODY = 20 * 1024 * 1024  # bytes; a full-canvas PNG is well under this
-Drawing = tuple[Image.Image, str, int]  # (image, style, cols)
+MAX_BODY = 20 * 1024 * 1024  # bytes; the page sends photos downscaled to <= 1600 px, well under this
 
 
-def decode_png(data_url: str) -> Image.Image:
-    """Decode a 'data:image/png;base64,...' URL from the canvas."""
+class Request(NamedTuple):
+    image: str      # data URL of the canvas (drawing) or an uploaded photo
+    style: str
+    cols: int
+    photo: bool     # render tones (dither/edges) instead of strokes
+    cutout: bool    # photo only: remove the background first
+
+
+Drawing = tuple[Image.Image, str, int, bool]  # (image, style, cols, photo), handed back to the CLI
+
+
+def decode_image(data_url: str) -> Image.Image:
+    """Decode a 'data:image/...;base64,...' URL from the page."""
     payload = data_url.partition(",")[2]  # empty if malformed -> Image.open raises OSError
     return Image.open(io.BytesIO(base64.b64decode(payload)))
 
 
-def parse_drawing(body: bytes) -> Drawing:
-    """Validate a POST body {png, style, cols}; raises ValueError/KeyError on bad input."""
+def parse_request(body: bytes) -> Request:
+    """Validate a POST body {image, style, cols, photo?, cutout?}; raises ValueError/KeyError/TypeError."""
     data = json.loads(body)
-    style, cols = data["style"], int(data["cols"])
-    if style not in STYLES or not 1 <= cols <= 500:
-        raise ValueError("bad style or cols")
-    return decode_png(data["png"]), style, cols
+    req = Request(data["image"], data["style"], int(data["cols"]),
+                  bool(data.get("photo")), bool(data.get("cutout", True)))
+    if not isinstance(req.image, str) or req.style not in STYLES or not 1 <= req.cols <= 500:
+        raise ValueError("bad image, style or cols")
+    return req
+
+
+@lru_cache(maxsize=4)
+def load(data_url: str, cutout: bool) -> Image.Image:
+    """Decode the image and, if asked, cut out its subject. Cached so width/style changes skip the model."""
+    img = decode_image(data_url)
+    img.load()
+    if cutout:
+        from d2m import subject  # optional dependency, only needed for photos
+        img = subject.cutout(img)
+    return img
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,15 +71,18 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_BODY:
             return self.send_error(413)
         try:
-            drawing = parse_drawing(self.rfile.read(length))
-        except (ValueError, KeyError, OSError):
+            req = parse_request(self.rfile.read(length))
+            img = load(req.image, req.photo and req.cutout)
+        except (ValueError, KeyError, TypeError, OSError):
             return self.send_error(400)
+        except RuntimeError as err:  # photo extra missing or model download failed: tell the page why
+            return self._reply(str(err).encode(), "text/plain; charset=utf-8", status=422)
         if self.path == "/done":
-            self.server.drawing = drawing
-        self._reply(to_text(*drawing).encode(), "text/plain; charset=utf-8")
+            self.server.drawing = (img, req.style, req.cols, req.photo)
+        self._reply(to_text(img, req.style, req.cols, photo=req.photo).encode(), "text/plain; charset=utf-8")
 
-    def _reply(self, body: bytes, content_type: str) -> None:
-        self.send_response(200)
+    def _reply(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

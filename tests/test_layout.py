@@ -36,3 +36,9 @@ def test_ruler_lines_end_with_their_width():
     lines = layout.ruler(20).splitlines()
     assert lines[0] == "##### 5"
     assert lines[-1] == "#" * 20 + " 20"
+
+
+def test_grid_size_caps_tall_subjects():
+    assert layout.grid_size(100, 100, 32) == (32, 16)            # fits: unchanged
+    cols, rows = layout.grid_size(200, 1600, 32)                 # 1:8 tree trunk
+    assert rows == 64 and cols == 16                             # capped at 2 x 32 rows, narrower

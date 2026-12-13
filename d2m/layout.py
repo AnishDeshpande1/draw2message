@@ -5,9 +5,21 @@ CHAR_ASPECT = 2.0                       # monospace cell height / width
 CELL_PX = {"braille": (2, 4), "lines": (6, 12)}  # mask pixels per character (w, h)
 
 
+MAX_ROWS_PER_COL = 2  # tallest art allowed: rows <= 2 x cols (tall subjects shrink in width instead)
+
+
 def grid_rows(width: int, height: int, cols: int) -> int:
     """Number of text rows that keeps the image's aspect ratio at `cols` columns."""
     return max(1, round(cols * height / width / CHAR_ASPECT))
+
+
+def grid_size(width: int, height: int, cols: int) -> tuple[int, int]:
+    """(cols, rows) that keep the aspect ratio and fit within cols x (MAX_ROWS_PER_COL * cols)."""
+    max_rows = MAX_ROWS_PER_COL * cols
+    rows = grid_rows(width, height, cols)
+    if rows <= max_rows:
+        return cols, rows
+    return max(1, round(max_rows * CHAR_ASPECT * width / height)), max_rows
 
 
 def mask_size(cols: int, rows: int, style: str) -> tuple[int, int]:

@@ -5,9 +5,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pyperclip
-from PIL import Image
+from PIL import Image, ImageOps
 
-from d2m import STYLES, braille, layout, to_text
+from d2m import STYLES, layout, to_text
 
 OUT_DIR = Path("out")  # relative to where d2m is run
 
@@ -35,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     convert.add_argument("image", type=Path)
     convert.add_argument("--threshold", type=int, default=128, help="0-255; darker pixels are ink")
     convert.add_argument("--invert", action="store_true", help="light drawing on dark background")
+    convert.add_argument("--photo", action="store_true",
+                         help="photo mode: cut out the subject, then shade (braille) or trace edges (lines)")
+    convert.add_argument("--no-cutout", action="store_true", help="with --photo: keep the background")
     calibrate = sub.add_parser("calibrate", parents=[shared],
                                help="print a width ruler to paste into the chat app")
     calibrate.add_argument("--width", type=int, default=80, metavar="N", help="widest ruler line (default 80)")
@@ -44,6 +47,15 @@ def build_parser() -> argparse.ArgumentParser:
 def resolve_cols(args: argparse.Namespace) -> int:
     """Column count from --width or the device preset (laptop by default)."""
     return args.width or layout.PRESETS[args.device or "laptop"]
+
+
+def load_image(args: argparse.Namespace) -> Image.Image:
+    """Open the image upright (phones store rotation in EXIF); with --photo, cut out the subject."""
+    img = ImageOps.exif_transpose(Image.open(args.image))
+    if args.photo and not args.no_cutout:
+        from d2m import subject  # optional dependency, only needed for photos
+        img = subject.cutout(img)
+    return img
 
 
 def emit(text: str, path: Path | None, copy: bool) -> None:
@@ -76,16 +88,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "convert":
-        img = Image.open(args.image)
-        text = to_text(img, args.style, resolve_cols(args), args.threshold, args.invert)
+        try:
+            img = load_image(args)
+        except RuntimeError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
+        text = to_text(img, args.style, resolve_cols(args), args.threshold, args.invert, args.photo)
         path = args.output or OUT_DIR / f"{args.image.stem}.txt"
     else:
         from d2m import server  # only the draw command needs the web server
         drawing = server.serve(args.style, resolve_cols(args), open_browser=not args.no_browser)
         if drawing is None:
             return 1
-        img, style, cols = drawing
-        text = to_text(img, style, cols)
+        img, style, cols, photo = drawing
+        text = to_text(img, style, cols, photo=photo)
         path = args.output or OUT_DIR / f"drawing-{datetime.now():%Y%m%d-%H%M%S}.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         img.save(path.with_suffix(".png"))  # keep the source so it can be re-rendered later
